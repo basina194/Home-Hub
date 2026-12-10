@@ -1,0 +1,45 @@
+# Utrzymuje darmową instancję Render wybudzoną i wywołuje przypomnienia.
+# Render (plan Free) usypia usługę po ~15 min bez ruchu, a wybudzenie trwa ~50 s+.
+# W tym czasie krótkie crony (np. cron-job.org, limit 30 s) dostają 503/timeout.
+# Ten job czeka na wybudzenie (długi timeout + ponowienia), więc nie gubi wywołań.
+#
+# Wymaga sekretu repozytorium: RENDER_URL, np. https://twoja-usluga.onrender.com
+name: Render keep-alive
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # co 10 min (GitHub może opóźnić start o kilka minut)
+  workflow_dispatch: {}
+
+concurrency:
+  group: render-keepalive
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Wybudź serwer (czekaj aż odpowie)
+        env:
+          RENDER_URL: ${{ secrets.RENDER_URL }}
+        run: |
+          if [ -z "$RENDER_URL" ]; then
+            echo "::error::Brak sekretu RENDER_URL (Settings > Secrets and variables > Actions)."
+            exit 1
+          fi
+          URL="${RENDER_URL%/}"
+          for i in 1 2 3 4 5 6; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 "$URL/ping" || echo 000)
+            echo "Próba $i: HTTP $code"
+            if [ "$code" = "200" ]; then break; fi
+            if [ "$i" = "6" ]; then echo "::error::Serwer nie wstał."; exit 1; fi
+            sleep 15
+          done
+
+      - name: Uruchom sprawdzenie przypomnień
+        env:
+          RENDER_URL: ${{ secrets.RENDER_URL }}
+        run: |
+          curl -fsS --retry 3 --retry-all-errors --retry-delay 10 --max-time 60 \
+            "${RENDER_URL%/}/api/cron/reminders"

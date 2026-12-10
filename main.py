@@ -477,14 +477,31 @@ async def check_and_send_calendar_reminders():
         logger.error("Błąd podczas sprawdzania przypomnień kalendarza: %s", exc)
 
 
+REMINDERS_LOCK = asyncio.Lock()
+BACKGROUND_TASKS: set = set()
+
+
+async def run_reminders_once() -> bool:
+    """Uruchamia jedno sprawdzenie przypomnień, chyba że inne już trwa.
+    Pętla w aplikacji i zewnętrzny cron mogą trafić w ten sam moment; blokada
+    zapobiega podwójnej wysyłce tego samego powiadomienia na Telegram.
+    Zwraca False, jeśli sprawdzenie zostało pominięte, bo inne jeszcze trwa.
+    """
+    if REMINDERS_LOCK.locked():
+        return False
+    async with REMINDERS_LOCK:
+        try:
+            await check_and_send_calendar_reminders()
+        except Exception as exc:
+            logger.error("Błąd w sprawdzaniu przypomnień: %s", exc)
+    return True
+
+
 async def calendar_reminder_loop():
     """Cykliczna pętla sprawdzająca przypomnienia co 60 sekund."""
     logger.info("Uruchomiono pętlę automatycznych przypomnień kalendarza (Telegram).")
     while True:
-        try:
-            await check_and_send_calendar_reminders()
-        except Exception as exc:
-            logger.error("Błąd w pętli przypomnień: %s", exc)
+        await run_reminders_once()
         await asyncio.sleep(60)
 
 
@@ -724,8 +741,12 @@ async def trigger_reminders_cron(request: Request):
     """Sprawdzenie i wysyłka przypomnień kalendarza.
     Obsługuje GET i POST z zewnętrznego crona (np. cron-job.org) oraz wywołania z aplikacji.
     Zwraca ultra-krótką odpowiedź tekstową 2 bajty ('OK'), co zapobiega błędowi 'zbyt duży rozmiar danych wyjściowych'.
+    Sprawdzenie startuje w tle, a odpowiedź wraca od razu: cron nie czeka na Supabase
+    i Telegram, więc nie przekracza swojego limitu czasu (cron-job.org: 30 s).
     """
-    await check_and_send_calendar_reminders()
+    task = asyncio.create_task(run_reminders_once())
+    BACKGROUND_TASKS.add(task)
+    task.add_done_callback(BACKGROUND_TASKS.discard)
     return Response(content="OK", media_type="text/plain")
 
 
