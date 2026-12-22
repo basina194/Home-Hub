@@ -507,6 +507,32 @@ async def calendar_reminder_loop():
         await asyncio.sleep(60)
 
 
+# Adres, pod który aplikacja pinguje samą siebie. Render ustawia RENDER_EXTERNAL_URL sam.
+SELF_PING_URL = (os.environ.get("SELF_PING_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+SELF_PING_INTERVAL = int(os.environ.get("SELF_PING_INTERVAL", "600"))  # 10 min (< 15 min usypiania)
+
+
+async def self_keepalive_loop():
+    """Pinguje publiczny adres aplikacji co SELF_PING_INTERVAL sekund.
+    Zapytanie wychodzi do internetu i wraca przez proxy Render, więc liczy się jako ruch
+    przychodzący i darmowa instancja nie zasypia. Nie zależy od cron-job.org, którego
+    zapytania Render potrafi odrzucać (503/403), mimo że aplikacja działa.
+    """
+    if not SELF_PING_URL:
+        logger.info("Self-ping wyłączony: brak RENDER_EXTERNAL_URL/SELF_PING_URL.")
+        return
+    url = f"{SELF_PING_URL}/ping"
+    logger.info("Self-ping co %s s na %s", SELF_PING_INTERVAL, url)
+    while True:
+        await asyncio.sleep(SELF_PING_INTERVAL)
+        try:
+            resp = await get_http_client().get(url, timeout=30.0)
+            if resp.status_code != 200:
+                logger.warning("Self-ping: HTTP %s", resp.status_code)
+        except Exception as exc:
+            logger.warning("Self-ping nieudany: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global HTTP_CLIENT
@@ -515,8 +541,10 @@ async def lifespan(app: FastAPI):
         limits=httpx.Limits(max_keepalive_connections=20, max_connections=40)
     )
     reminder_task = asyncio.create_task(calendar_reminder_loop())
+    keepalive_task = asyncio.create_task(self_keepalive_loop())
     yield
     reminder_task.cancel()
+    keepalive_task.cancel()
     if HTTP_CLIENT and not HTTP_CLIENT.is_closed:
         await HTTP_CLIENT.aclose()
 
