@@ -5,10 +5,12 @@ import json
 import base64
 import asyncio
 import datetime
+import html
 import time
 import uuid
 import logging
 import secrets
+from collections import deque
 from typing import List, Optional
 from contextlib import asynccontextmanager
 
@@ -1094,14 +1096,14 @@ def parse_calendar_input(text: str, default_user: str = "Bartosz") -> tuple[str,
     - '15.11 dentysta 16:30' -> ('Dentysta', '2026-11-15', '16:30', 'Bartosz')
     - 'śmieci jutro bio' -> ('Bio', '2026-11-10', '', 'Śmieci')
     """
-    now = datetime.date.today()
+    now = get_poland_time().date()
     cleaned = text.strip()
 
     # 1. Obsługa prefixów (w tym z literówkami i 'dodaj')
     for prefix in [
-        "dodaj do kalendarza", "dodaj kalendarz", "dodaj kalednarz", "dodaj termin", "dodaj do terminu",
+        "dodaj do kalendarza", "dodaj kalendarz", "dodaj kalednarz", "dodaj terminy", "dodaj termin", "dodaj do terminu",
         "dodaj wydarzenie", "dodaj wizytę", "dodaj wizyte", "dodaj spotkanie", "dodaj śmieci", "dodaj smieci",
-        "/kalendarz", "kalendarz", "/kalednarz", "kalednarz", "/termin", "termin",
+        "/kalendarz", "kalendarz", "/kalednarz", "kalednarz", "/terminy", "terminy", "/termin", "termin",
         "/smieci", "smieci", "/śmieci", "śmieci", "/wydarzenie", "wydarzenie",
         "/spotkanie", "spotkanie", "/wizyta", "wizyta", "/event", "event"
     ]:
@@ -1227,19 +1229,139 @@ def parse_calendar_input(text: str, default_user: str = "Bartosz") -> tuple[str,
     # 5. Oczyszczenie tytułu ze zbędnych słów kluczowych i łączników
     cleaned = re.sub(r'\b(daria|darii|bartosz|bartosza|bartek|bartka|wspólne|wspolne|wspólny|wspolny)\b', '', cleaned, flags=re.I).strip()
     cleaned = re.sub(r'^(o|w|we|na|ze|z|dla|do)\s+', '', cleaned, flags=re.I).strip()
-    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip(' \t-–—:,;')
     title = (cleaned[0].upper() + cleaned[1:]) if cleaned else "Wydarzenie"
 
     return title, event_date, time_str, cat
 
 
+DATE_MENTION_RE = re.compile(
+    r'\b(?:'
+    r'pojutrze|jutro|dzisiaj|dziś'
+    r'|(?:0?[1-9]|[12]\d|3[01])[./-](?:0?[1-9]|1[0-2])(?:[./-]\d{4})?(?!\d)'
+    r'|\d{1,2}\s+(?:stycz|lut|marz|kwiet|maj|czerwc|lip|sierp|wrze[śs]|pa[źz]dziernik|listopad|grudzi)\w*'
+    r'|poniedzia[łl]\w*|wtor\w*|[śs]rod\w*|czwart\w*|pi[ąa]t(?:ek|k)\w*|sobot\w*|niedziel\w*'
+    r')',
+    flags=re.IGNORECASE
+)
+TIME_MENTION_RE = re.compile(
+    r'\b(?:o\s+|godz(?:ina|inie|\.)?\s*)(?:[01]?\d|2[0-3])\b|\b(?:[01]?\d|2[0-3]):[0-5]\d\b',
+    flags=re.IGNORECASE
+)
+
+
+def looks_like_multiple_events(text: str) -> bool:
+    """Czy wiadomość opisuje więcej niż jeden termin (kilka dat, kilka godzin albo kilka linii)."""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    return (
+        len(lines) > 1
+        or len(DATE_MENTION_RE.findall(text)) > 1
+        or len(TIME_MENTION_RE.findall(text)) > 1
+    )
+
+
+def parse_multiple_calendar_events(text: str, default_user: str = "Bartosz") -> list[dict]:
+    """Prosty parser awaryjny (bez AI) dla wiadomości z jednym lub kilkoma terminami.
+    Fragment bez własnej daty dziedziczy datę poprzedniego ('jutro dentysta o 10 i fryzjer o 15').
+    Zwraca pustą listę, gdy w tekście nie ma żadnej daty."""
+    def has_title(chunk: str) -> bool:
+        return parse_calendar_input(chunk, default_user)[0] != "Wydarzenie"
+
+    chunks: list[str] = []
+    for piece in re.split(r'\n|;|,|\s+(?:i|oraz)\s+', text):
+        piece = piece.strip()
+        if not piece:
+            continue
+        has_date = bool(DATE_MENTION_RE.search(piece))
+        has_when = has_date or bool(TIME_MENTION_RE.search(piece))
+        # Nowy termin: kolejna data, albo data/godzina, gdy obie strony mają własną treść
+        if not chunks or (has_date and DATE_MENTION_RE.search(chunks[-1])) or (
+            has_when and has_title(piece) and has_title(chunks[-1])
+        ):
+            chunks.append(piece)
+        else:
+            chunks[-1] += " " + piece
+
+    events = []
+    last_date = ""
+    for chunk in chunks:
+        title, ev_date, ev_time, cat = parse_calendar_input(chunk, default_user)
+        if DATE_MENTION_RE.search(chunk):
+            last_date = ev_date
+        elif not last_date:
+            continue
+        events.append({"title": title, "event_date": last_date, "event_time": ev_time, "category": cat})
+    return normalize_calendar_events(events)[0]
+
+
+def normalize_calendar_events(raw_events: list) -> tuple[list[dict], int]:
+    """Sprawdza daty i godziny, usuwa duplikaty. Zwraca (poprawne wydarzenia, liczba pominiętych)."""
+    events: list[dict] = []
+    seen = set()
+    skipped = 0
+    for raw in raw_events:
+        title = str(raw.get("title") or "").strip()
+        try:
+            ev_date = datetime.date.fromisoformat(str(raw.get("event_date") or "").strip()[:10]).isoformat()
+        except ValueError:
+            ev_date = ""
+        if not title or not ev_date:
+            skipped += 1
+            continue
+        m_time = re.match(r'^([01]?\d|2[0-3])[:.]([0-5]\d)', str(raw.get("event_time") or "").strip())
+        ev_time = f"{int(m_time.group(1)):02d}:{m_time.group(2)}" if m_time else ""
+        key = (title.lower(), ev_date, ev_time)
+        if key in seen:
+            continue
+        seen.add(key)
+        events.append({
+            "title": title,
+            "event_date": ev_date,
+            "event_time": ev_time,
+            "category": raw.get("category") or "Wspólne"
+        })
+    return events, skipped
+
+
+TELEGRAM_TEXT_LIMIT = 4000  # Telegram odrzuca wiadomości powyżej 4096 znaków
+
+
+def split_telegram_text(text: str) -> list[str]:
+    """Dzieli długi tekst na części mieszczące się w limicie Telegrama (po liniach)."""
+    parts = [""]
+    for line in text.split("\n"):
+        while len(line) > TELEGRAM_TEXT_LIMIT:
+            parts.append(line[:TELEGRAM_TEXT_LIMIT])
+            line = line[TELEGRAM_TEXT_LIMIT:]
+        if len(parts[-1]) + len(line) + 1 > TELEGRAM_TEXT_LIMIT:
+            parts.append(line)
+        else:
+            parts[-1] = f"{parts[-1]}\n{line}" if parts[-1] else line
+    return [part for part in parts if part.strip()]
+
+
+async def call_telegram(method: str, payload: dict) -> Optional[dict]:
+    """Wywołuje Telegram API. Gdy Telegram odrzuci formatowanie HTML (np. znak '<' w tekście od AI),
+    ponawia wysyłkę czystym tekstem, żeby wiadomość nie przepadła."""
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
+    client = get_http_client()
+    resp = await client.post(url, json=payload)
+    if resp.status_code == 400 and "parse entities" in resp.text:
+        plain = {k: v for k, v in payload.items() if k != "parse_mode"}
+        plain["text"] = html.unescape(re.sub(r'</?(?:b|i|u|s|code|pre)>', '', payload["text"]))
+        resp = await client.post(url, json=plain)
+    if resp.status_code != 200:
+        logger.warning("Telegram %s zwrócił kod %s: %s", method, resp.status_code, resp.text[:200])
+        return None
+    return resp.json()
+
+
 async def reply_telegram(chat_id: int | str, text: str) -> None:
     if not TELEGRAM_BOT_TOKEN or not chat_id:
         return
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     try:
-        client = get_http_client()
-        await client.post(url, json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"})
+        for part in split_telegram_text(text):
+            await call_telegram("sendMessage", {"chat_id": chat_id, "text": part, "parse_mode": "HTML"})
     except Exception as exc:
         logger.error("Błąd wysyłki Telegram reply: %s", exc)
 
@@ -1256,9 +1378,13 @@ async def download_telegram_file(file_id: str) -> tuple[bytes, str]:
         )
         data = info_res.json()
         if not data.get("ok"):
+            logger.error("Telegram getFile odrzucony: %s", data.get("description"))
             return b"", ""
         file_path = data["result"]["file_path"]
         file_res = await client.get(f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}")
+        if file_res.status_code != 200:
+            logger.error("Pobieranie pliku Telegram: HTTP %s", file_res.status_code)
+            return b"", ""
         return file_res.content, file_path
     except Exception as exc:
         logger.error("Błąd pobierania pliku Telegram (%s): %s", file_id, exc)
@@ -1299,6 +1425,49 @@ def parse_time_from_text(t: str) -> Optional[str]:
     return None
 
 
+def _non_time_words(text: str) -> list[str]:
+    fillers = {
+        "o", "na", "godz", "godzina", "godzinie", "około", "okolo", "ok", "chyba", "rano",
+        "wieczorem", "w", "południe", "po", "południu", "będzie", "bedzie", "tak"
+    }
+    return [w for w in re.findall(r'[^\W\d_]+', text.lower()) if w not in fillers]
+
+
+def parse_time_reply(text: str) -> Optional[str]:
+    """Godzina tylko wtedy, gdy cała wiadomość jest godziną ('14:30', 'o 16').
+    'Fryzjer 5.01 o 12' to nowy termin, a nie odpowiedź na pytanie o godzinę."""
+    if _non_time_words(text) or len(re.findall(r'\d+', text)) > 2:
+        return None
+    return parse_time_from_text(text)
+
+
+async def save_calendar_events(events: list[dict], sender: str) -> bool:
+    """Zapisuje wszystkie wydarzenia jednym zapytaniem (albo wszystkie, albo żadne)."""
+    try:
+        resp = await get_http_client().post(
+            f"{SUPABASE_URL}/rest/v1/home_calendar",
+            headers=supabase_headers(),
+            json=[{
+                "title": ev.get("title", "Wydarzenie"),
+                "event_date": ev.get("event_date"),
+                "event_time": ev.get("event_time", ""),
+                "category": ev.get("category", "Wspólne"),
+                "created_by": f"TG ({sender})"
+            } for ev in events]
+        )
+    except Exception as exc:
+        logger.error("Błąd zapisu wydarzeń do Supabase: %s", exc)
+        return False
+    if resp.status_code not in (200, 201):
+        logger.error("Supabase odrzucił zapis wydarzeń: HTTP %s %s", resp.status_code, resp.text[:200])
+        return False
+    await ws_manager.broadcast_refresh("calendar")
+    return True
+
+
+CALENDAR_SAVE_ERROR = "⚠️ <b>Nie udało się zapisać wydarzeń w kalendarzu.</b>\nNic nie zostało dodane. Spróbuj zatwierdzić jeszcze raz za chwilę."
+
+
 def find_next_event_needing_time(events: list[dict], start_idx: int = 0) -> Optional[int]:
     """Zwraca indeks pierwszego wydarzenia bez ustalonej godziny (z pominięciem kategorii Śmieci)."""
     for idx in range(start_idx, len(events)):
@@ -1329,17 +1498,18 @@ def format_events_summary(events: list[dict]) -> str:
 async def send_telegram_with_keyboard(chat_id: int | str, text: str, inline_keyboard: list) -> Optional[dict]:
     if not TELEGRAM_BOT_TOKEN or not chat_id:
         return None
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     try:
-        client = get_http_client()
-        resp = await client.post(url, json={
+        parts = split_telegram_text(text)
+        for part in parts[:-1]:
+            await call_telegram("sendMessage", {"chat_id": chat_id, "text": part, "parse_mode": "HTML"})
+        data = await call_telegram("sendMessage", {
             "chat_id": chat_id,
-            "text": text,
+            "text": parts[-1],
             "parse_mode": "HTML",
             "reply_markup": {"inline_keyboard": inline_keyboard}
         })
-        if resp.status_code == 200:
-            return resp.json().get("result")
+        if data:
+            return data.get("result")
     except Exception as exc:
         logger.error("Błąd wysyłki Telegram z klawiaturą: %s", exc)
     return None
@@ -1354,11 +1524,11 @@ async def edit_telegram_message(
 ) -> None:
     if not TELEGRAM_BOT_TOKEN or not chat_id or not message_id:
         return
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/editMessageText"
+    parts = split_telegram_text(text)
     payload = {
         "chat_id": chat_id,
         "message_id": message_id,
-        "text": text,
+        "text": parts[0],
         "parse_mode": "HTML"
     }
     if inline_keyboard is not None:
@@ -1366,8 +1536,9 @@ async def edit_telegram_message(
     elif remove_keyboard:
         payload["reply_markup"] = {"inline_keyboard": []}
     try:
-        client = get_http_client()
-        await client.post(url, json=payload)
+        await call_telegram("editMessageText", payload)
+        for part in parts[1:]:
+            await call_telegram("sendMessage", {"chat_id": chat_id, "text": part, "parse_mode": "HTML"})
     except Exception as exc:
         logger.error("Błąd edycji wiadomości Telegram: %s", exc)
 
@@ -1403,9 +1574,11 @@ async def ask_time_decision_for_event(
     cat = ev.get("category", "Wspólne")
     cat_icons = {"Bartosz": "🧔", "Daria": "🌸", "Wspólne": "🏡", "Śmieci": "🗑️"}
     icon = cat_icons.get(cat, "📌")
+    total = len(pending["events"])
+    position = f" ({event_idx + 1} z {total})" if total > 1 else ""
 
     msg = (
-        f"📋 <b>Dodawanie wydarzenia do kalendarza:</b>\n"
+        f"📋 <b>Dodawanie wydarzenia do kalendarza{position}:</b>\n"
         f"• {icon} <b>{title}</b>\n"
         f"  📅 Data: <b>{d}</b> <i>[{cat}]</i>\n\n"
         f"❓ <b>Czy ustalono już godzinę tego wydarzenia?</b>"
@@ -1416,6 +1589,8 @@ async def ask_time_decision_for_event(
             {"text": "❌ Nie, cały dzień", "callback_data": f"cal_time_no:{token}"}
         ]
     ]
+    if find_next_event_needing_time(pending["events"], event_idx + 1) is not None:
+        keyboard.append([{"text": "⏭️ Wszystkie pozostałe na cały dzień", "callback_data": f"cal_time_rest:{token}"}])
 
     if message_id:
         await edit_telegram_message(
@@ -1469,7 +1644,7 @@ async def ask_calendar_final_approval(
         ]
     ]
 
-    if message_id:
+    if message_id and len(full_text) <= TELEGRAM_TEXT_LIMIT:
         await edit_telegram_message(
             chat_id,
             message_id,
@@ -1547,6 +1722,8 @@ async def handle_calendar_callback(
             await answer_telegram_callback(callback_query_id, "Wpis wygasł lub został anulowany.")
             return
 
+        # Wpisana za chwilę godzina ma trafić do tego wydarzenia, nawet jeśli w międzyczasie doszły nowe
+        LAST_PENDING_PER_CHAT[str(chat_id)] = token
         pending["state"] = "awaiting_time_input"
         idx = pending.get("current_time_idx", 0)
         ev = pending["events"][idx]
@@ -1588,6 +1765,16 @@ async def handle_calendar_callback(
             await ask_calendar_final_approval(chat_id, token, message_id=message_id)
         return
 
+    # 2b. Pozostałe wydarzenia bez godziny zostają na cały dzień
+    if data.startswith("cal_time_rest:"):
+        token = data.split(":", 1)[1]
+        if token not in PENDING_CALENDAR_ACTIONS:
+            await answer_telegram_callback(callback_query_id, "Wpis wygasł lub został anulowany.")
+            return
+        await answer_telegram_callback(callback_query_id, "Ustawiono: cały dzień")
+        await ask_calendar_final_approval(chat_id, token, message_id=message_id)
+        return
+
     # 3. Ostateczne zatwierdzenie dodania do kalendarza
     if data.startswith("cal_ok:"):
         token = data.split(":", 1)[1]
@@ -1605,20 +1792,12 @@ async def handle_calendar_callback(
         events = pending.get("events", [])
         sender = pending.get("sender", user_name)
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            for ev in events:
-                await client.post(
-                    f"{SUPABASE_URL}/rest/v1/home_calendar",
-                    headers=supabase_headers(),
-                    json={
-                        "title": ev.get("title", "Wydarzenie"),
-                        "event_date": ev.get("event_date"),
-                        "event_time": ev.get("event_time", ""),
-                        "category": ev.get("category", "Wspólne"),
-                        "created_by": f"TG ({sender})"
-                    }
-                )
-        await ws_manager.broadcast_refresh("calendar")
+        if not await save_calendar_events(events, sender):
+            PENDING_CALENDAR_ACTIONS[token] = pending
+            LAST_PENDING_PER_CHAT[chat_id_str] = token
+            await answer_telegram_callback(callback_query_id, "Błąd zapisu.")
+            await reply_telegram(chat_id, CALENDAR_SAVE_ERROR)
+            return
         await answer_telegram_callback(callback_query_id, "Dodano do kalendarza!")
 
         summary = format_events_summary(events)
@@ -1842,10 +2021,12 @@ async def run_gemini_agent(
 ) -> tuple[str, bool, list[dict]]:
     """Wywołuje Agenta Gemini z kontekstem aktualnego stanu domu i adaptacyjnym doborem modelu."""
     if not GEMINI_API_KEY:
-        return "", False, []
+        return "Brak klucza GEMINI_API_KEY na serwerze.", False, []
 
-    today_str = str(datetime.date.today())
-    now_time = datetime.datetime.now().strftime("%H:%M")
+    now_pl = get_poland_time()
+    today_str = now_pl.date().isoformat()
+    now_time = now_pl.strftime("%H:%M")
+    weekday = ["poniedziałek", "wtorek", "środa", "czwartek", "piątek", "sobota", "niedziela"][now_pl.weekday()]
     client = get_http_client()
 
     # 1. Równoległe, zwięzłe pobranie stanu z Supabase (oszczędność ~300ms i 80% tokenów)
@@ -1876,18 +2057,19 @@ async def run_gemini_agent(
         logger.warning("Błąd szybkiego odczytu kontekstu: %s", e)
 
     # Zoptymalizowany, ultra-zwięzły prompt (zmniejsza zużycie tokenów o ponad 60%)
-    system_prompt = f"""Asystent domowy Home Hub dla Bartosza i Darii (Gąsawa, 88-410). Dziś: {today_str} {now_time}.
+    system_prompt = f"""Asystent domowy Home Hub dla Bartosza i Darii (Gąsawa, 88-410). Dziś: {weekday} {today_str} {now_time}.
 Aktywne zakupy: {shopping_text}.
 Nadchodzący kalendarz: {calendar_text}.
 Instrukcje:
 1. Zakupy -> 'add_shopping' (nazwy, ilości). Nigdy nie wstawiaj do nazwy produktu prefiksów takich jak 'dodaj do zakupów', 'kup', 'na listę'.
 2. Kupione rzeczy ('kupiłem', 'skreśl') -> 'complete_shopping'.
-3. Terminy/wydarzenia/śmieci (tekst/foto/głos) -> 'add_calendar' ('calendar_event' lub 'calendar_events', kategoria: Bartosz/Daria/Wspólne/Śmieci). ZAWSZE jeśli w treści podano godzinę (np. '10.00', '10:00', 'godz 10', 'o 14'), wpisz ją do 'event_time' (HH:MM) i usuń ją z 'title'.
+3. Terminy/wydarzenia/śmieci (tekst/foto/głos) -> 'add_calendar' z listą 'calendar_events' (event_date: RRRR-MM-DD, kategoria: Bartosz/Daria/Wspólne/Śmieci). KAŻDY termin z treści lub zdjęcia to osobny element listy, nie pomijaj i nie łącz żadnego. ZAWSZE jeśli w treści podano godzinę (np. '10.00', '10:00', 'godz 10', 'o 14'), wpisz ją do 'event_time' (HH:MM) i usuń ją z 'title'.
 4. W polu 'reply' napisz zwięzłą, naturalną odpowiedź (1-2 zdania, emoji)."""
 
     generation_config = {
-        "temperature": 0.2,
-        "max_output_tokens": 400,
+        # Limit obejmuje też tokeny "myślenia" modelu. Przy 400 odpowiedź urywała się w połowie JSON-a.
+        "max_output_tokens": 8192,
+        "thinking_config": {"thinking_level": "low"},
         "response_mime_type": "application/json",
         "response_schema": {
             "type": "OBJECT",
@@ -1915,16 +2097,6 @@ Instrukcje:
                             "complete_items": {
                                 "type": "ARRAY",
                                 "items": {"type": "STRING"}
-                            },
-                            "calendar_event": {
-                                "type": "OBJECT",
-                                "properties": {
-                                    "title": {"type": "STRING"},
-                                    "event_date": {"type": "STRING"},
-                                    "event_time": {"type": "STRING"},
-                                    "category": {"type": "STRING", "enum": ["Bartosz", "Daria", "Wspólne", "Śmieci"]}
-                                },
-                                "required": ["title", "event_date", "category"]
                             },
                             "calendar_events": {
                                 "type": "ARRAY",
@@ -1963,33 +2135,52 @@ Instrukcje:
     }
 
     try:
-        resp = None
-        used_model = None
+        result = None
+        statuses = []
+        deadline = time.monotonic() + 100
         for m in models_to_try:
+            remaining = deadline - time.monotonic()
+            if remaining < 5:
+                logger.warning("Przekroczono łączny czas oczekiwania na Gemini.")
+                break
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={GEMINI_API_KEY}"
             try:
-                r = await client.post(url, json=payload, timeout=20.0)
-                if r.status_code == 200:
-                    resp = r
-                    used_model = m
-                    logger.info("Zapytanie AI pomyślnie zrealizowane przez model: %s", m)
-                    break
-                elif r.status_code == 429:
-                    logger.warning("Model %s osiągnął limit (429 Quota Exceeded). Przechodzę do kolejnego...", m)
-                elif r.status_code == 503:
-                    logger.warning("Model %s jest przeciążony (503 High Demand). Przechodzę do kolejnego...", m)
-                else:
-                    logger.warning("Model %s zwrócił kod %s (%s). Próbuję kolejnego...", m, r.status_code, r.text[:100])
-            except (httpx.TimeoutException, httpx.RequestError) as net_err:
-                logger.warning("Timeout/błąd sieciowy dla %s: %s. Próbuję kolejnego...", m, net_err)
+                r = await client.post(url, json=payload, timeout=min(40.0 if media_parts else 20.0, remaining))
+            except httpx.RequestError as net_err:
+                statuses.append("timeout")
+                logger.warning("Timeout/błąd sieciowy dla %s: %s. Próbuję kolejnego...", m, type(net_err).__name__)
+                continue
+            if r.status_code != 200:
+                statuses.append(r.status_code)
+                logger.warning("Model %s zwrócił kod %s (%s). Próbuję kolejnego...", m, r.status_code, r.text[:200])
+                continue
+            try:
+                candidate = r.json()["candidates"][0]
+                raw_json = "".join(
+                    part.get("text", "") for part in candidate["content"]["parts"] if not part.get("thought")
+                )
+                parsed = json.loads(raw_json)
+                if not isinstance(parsed, dict):
+                    raise ValueError("odpowiedź nie jest obiektem JSON")
+            except (KeyError, IndexError, ValueError) as parse_err:
+                statuses.append("format")
+                finish = (r.json().get("candidates") or [{}])[0].get("finishReason")
+                logger.warning("Model %s zwrócił niepełną odpowiedź (finishReason=%s, %s). Próbuję kolejnego...", m, finish, parse_err)
+                continue
+            result = parsed
+            logger.info("Zapytanie AI pomyślnie zrealizowane przez model: %s", m)
+            break
 
-        if not resp or resp.status_code != 200:
-            logger.error("Wszystkie modele w kaskadzie Gemini wyczerpały limity lub napotkały błąd!")
-            return "", False, []
-
-        data = resp.json()
-        raw_json = data["candidates"][0]["content"]["parts"][0]["text"]
-        result = json.loads(raw_json)
+        if result is None:
+            logger.error("Żaden model Gemini nie odpowiedział poprawnie: %s", statuses)
+            if 429 in statuses:
+                reason = "Wyczerpany limit zapytań do Gemini (429)."
+            elif any(code in (400, 401, 402, 403) for code in statuses):
+                code = next(c for c in statuses if c in (400, 401, 402, 403))
+                reason = f"Gemini odrzuca zapytania (kod {code}). Sprawdź klucz API i rozliczenia w Google."
+            else:
+                reason = "Gemini chwilowo nie odpowiada."
+            return reason, False, []
 
         actions = result.get("actions", [])
         reply_text = result.get("reply", "Zrobione!")
@@ -2024,14 +2215,7 @@ Instrukcje:
                     refresh_shopping = True
 
             elif action_type == "add_calendar":
-                if act.get("calendar_event"):
-                    ev_item = act["calendar_event"]
-                    if ev_item.get("title") and ev_item.get("event_date"):
-                        proposed_calendar_events.append(ev_item)
-                if act.get("calendar_events"):
-                    for ev_item in act["calendar_events"]:
-                        if ev_item.get("title") and ev_item.get("event_date"):
-                            proposed_calendar_events.append(ev_item)
+                proposed_calendar_events.extend(act.get("calendar_events") or [])
 
             elif action_type == "delete_calendar" and act.get("delete_calendar_query"):
                 query = act["delete_calendar_query"].strip()
@@ -2044,6 +2228,10 @@ Instrukcje:
         if db_tasks:
             await asyncio.gather(*db_tasks, return_exceptions=True)
 
+        proposed_calendar_events, skipped = normalize_calendar_events(proposed_calendar_events)
+        if skipped:
+            reply_text += f"\n⚠️ Pominięte wpisy bez czytelnej daty: {skipped}."
+
         if refresh_shopping:
             await ws_manager.broadcast_refresh("shopping")
         if refresh_calendar:
@@ -2053,7 +2241,7 @@ Instrukcje:
 
     except Exception as exc:
         logger.error("Błąd wykonania Agenta Gemini: %s", exc)
-        return "", False, []
+        return "Wystąpił błąd podczas przetwarzania odpowiedzi AI.", False, []
 
 
 def check_telegram_authorization(user_id_str: str, chat_id_str: str) -> tuple[bool, str]:
@@ -2074,6 +2262,11 @@ def check_telegram_authorization(user_id_str: str, chat_id_str: str) -> tuple[bo
 
 
 # --- TELEGRAM WEBHOOK ---
+RECENT_UPDATE_IDS: deque = deque(maxlen=500)
+CHAT_LOCKS: dict[str, asyncio.Lock] = {}
+BACKGROUND_TASKS: set = set()
+
+
 @app.post("/api/webhook/telegram")
 async def telegram_webhook(request: Request, update: dict):
     # Weryfikacja Secret Token Telegrama (jeśli skonfigurowany w środowisku)
@@ -2083,6 +2276,36 @@ async def telegram_webhook(request: Request, update: dict):
             logger.warning("Odrzucono zapytanie do webhooka Telegram: nieprawidłowy nagłówek Secret Token")
             raise HTTPException(status_code=403, detail="Brak uprawnień.")
 
+    # Telegram ponawia wiadomość, gdy nie dostanie szybko odpowiedzi, a analiza zdjęcia trwa.
+    # Dlatego potwierdzamy od razu, pracujemy w tle i pomijamy powtórki.
+    update_id = update.get("update_id")
+    if update_id is not None:
+        if update_id in RECENT_UPDATE_IDS:
+            return {"ok": True}
+        RECENT_UPDATE_IDS.append(update_id)
+
+    task = asyncio.create_task(handle_telegram_update_safely(update))
+    BACKGROUND_TASKS.add(task)
+    task.add_done_callback(BACKGROUND_TASKS.discard)
+    return {"ok": True}
+
+
+async def handle_telegram_update_safely(update: dict) -> None:
+    chat_id = (update.get("message") or {}).get("chat", {}).get("id")
+    try:
+        if not chat_id:
+            await process_telegram_update(update)
+            return
+        # Wiadomości z jednego czatu po kolei (np. album zdjęć), przyciski bez czekania
+        async with CHAT_LOCKS.setdefault(str(chat_id), asyncio.Lock()):
+            await process_telegram_update(update)
+    except Exception:
+        logger.exception("Błąd obsługi wiadomości Telegram")
+        if chat_id and check_telegram_authorization("", str(chat_id))[0]:
+            await reply_telegram(chat_id, "⚠️ Coś poszło nie tak przy tej wiadomości. Spróbuj jeszcze raz.")
+
+
+async def process_telegram_update(update: dict) -> dict:
     # 0. Obsługa kliknięć w przyciski Inline (callback_query)
     if "callback_query" in update:
         cq = update["callback_query"]
@@ -2118,8 +2341,9 @@ async def telegram_webhook(request: Request, update: dict):
     caption = message.get("caption", "").strip()
     photo = message.get("photo")
     voice = message.get("voice")
+    document = message.get("document")
 
-    if not text and not photo and not voice:
+    if not text and not photo and not voice and not document:
         return {"ok": True}
 
     raw_sender = message.get("from", {})
@@ -2153,7 +2377,8 @@ async def telegram_webhook(request: Request, update: dict):
     # Sprawdzenie czy użytkownik odpowiada na proces dodawania kalendarza (godzina / zatwierdzenie)
     clean_text = text.lower().strip()
     last_token = LAST_PENDING_PER_CHAT.get(chat_id_str)
-    if last_token and last_token in PENDING_CALENDAR_ACTIONS:
+    # Tylko tekst może być odpowiedzią: zdjęcie lub głosówka to zawsze nowa sprawa
+    if text and last_token and last_token in PENDING_CALENDAR_ACTIONS:
         pending = PENDING_CALENDAR_ACTIONS[last_token]
         st = pending.get("state", "pending_approval")
 
@@ -2184,7 +2409,7 @@ async def telegram_webhook(request: Request, update: dict):
                 return {"ok": True}
 
             # A jeśli użytkownik od razu wpisał godzinę (np. '14:30' lub 'o 16'):
-            parsed_t = parse_time_from_text(text)
+            parsed_t = parse_time_reply(text)
             if parsed_t:
                 idx = pending.get("current_time_idx", 0)
                 if idx < len(pending["events"]):
@@ -2196,31 +2421,28 @@ async def telegram_webhook(request: Request, update: dict):
                     await ask_calendar_final_approval(chat_id, last_token)
                 return {"ok": True}
 
-        # KROK B: Użytkownik wprowadza godzinę tekstem
+        # KROK B: Użytkownik wprowadza godzinę tekstem (dłuższa wiadomość to nowa sprawa, idzie dalej)
         elif st == "awaiting_time_input":
-            if clean_text in ["brak", "nie", "anuluj", "cały dzień", "caly dzien", "pomiń", "pomin"]:
+            no_time = clean_text in ["brak", "nie", "nie wiem", "anuluj", "cały dzień", "caly dzien", "pomiń", "pomin"]
+            parsed_t = None if no_time else parse_time_reply(text)
+            if no_time or parsed_t:
                 idx = pending.get("current_time_idx", 0)
                 if idx < len(pending["events"]):
-                    pending["events"][idx]["event_time"] = ""
-            else:
-                parsed_t = parse_time_from_text(text)
-                if not parsed_t:
-                    await reply_telegram(
-                        chat_id,
-                        "⚠️ <i>Nie rozpoznałem godziny.</i>\n"
-                        "Napisz np. <b>14:30</b> lub <b>9:00</b> (albo napisz <i>brak</i>, jeśli wydarzenie ma być na cały dzień):"
-                    )
-                    return {"ok": True}
-                idx = pending.get("current_time_idx", 0)
-                if idx < len(pending["events"]):
-                    pending["events"][idx]["event_time"] = parsed_t
+                    pending["events"][idx]["event_time"] = parsed_t or ""
+                next_idx = find_next_event_needing_time(pending["events"], idx + 1)
+                if next_idx is not None:
+                    await ask_time_decision_for_event(chat_id, last_token, next_idx)
+                else:
+                    await ask_calendar_final_approval(chat_id, last_token)
+                return {"ok": True}
 
-            next_idx = find_next_event_needing_time(pending["events"], idx + 1)
-            if next_idx is not None:
-                await ask_time_decision_for_event(chat_id, last_token, next_idx)
-            else:
-                await ask_calendar_final_approval(chat_id, last_token)
-            return {"ok": True}
+            if len(_non_time_words(text)) < 2 and not text.startswith("/"):
+                await reply_telegram(
+                    chat_id,
+                    "⚠️ <i>Nie rozpoznałem godziny.</i>\n"
+                    "Napisz np. <b>14:30</b> lub <b>9:00</b> (albo napisz <i>brak</i>, jeśli wydarzenie ma być na cały dzień):"
+                )
+                return {"ok": True}
 
         # KROK C: Ostateczne zatwierdzenie wszystkich danych
         elif st == "pending_approval":
@@ -2229,20 +2451,11 @@ async def telegram_webhook(request: Request, update: dict):
                 LAST_PENDING_PER_CHAT.pop(chat_id_str, None)
                 if pending_act:
                     events = pending_act.get("events", [])
-                    async with httpx.AsyncClient(timeout=10.0) as client:
-                        for ev in events:
-                            await client.post(
-                                f"{SUPABASE_URL}/rest/v1/home_calendar",
-                                headers=supabase_headers(),
-                                json={
-                                    "title": ev.get("title", "Wydarzenie"),
-                                    "event_date": ev.get("event_date"),
-                                    "event_time": ev.get("event_time", ""),
-                                    "category": ev.get("category", "Wspólne"),
-                                    "created_by": f"TG ({sender})"
-                                }
-                            )
-                    await ws_manager.broadcast_refresh("calendar")
+                    if not await save_calendar_events(events, sender):
+                        PENDING_CALENDAR_ACTIONS[last_token] = pending_act
+                        LAST_PENDING_PER_CHAT[chat_id_str] = last_token
+                        await reply_telegram(chat_id, CALENDAR_SAVE_ERROR)
+                        return {"ok": True}
                     summary = format_events_summary(events)
                     await reply_telegram(
                         chat_id,
@@ -2256,36 +2469,42 @@ async def telegram_webhook(request: Request, update: dict):
                 await reply_telegram(chat_id, f"❌ <b>Odrzucono dodawanie ({sender}).</b>\nŻadne wydarzenia nie zostały zapisane w kalendarzu.")
                 return {"ok": True}
 
-    # 1. Obsługa zdjęć (Multimodal - lodówka, paragon, harmonogram śmieci z kartki)
-    if photo:
-        file_id = photo[-1]["file_id"]
-        content, _ = await download_telegram_file(file_id)
-        if content:
-            b64_img = base64.b64encode(content).decode("utf-8")
-            media_parts = [{"inline_data": {"mime_type": "image/jpeg", "data": b64_img}}]
-            prompt = caption or "Przeanalizuj to zdjęcie. Jeśli to lista zakupów lub paragon/lodówka - dodaj brakujące produkty. Jeśli to harmonogram śmieci - dodaj terminy do kalendarza."
-            reply, success, pending_events = await run_gemini_agent(prompt, sender, media_parts)
-            if success:
-                if pending_events:
-                    await ask_calendar_confirmation(chat_id, sender, pending_events, intro_msg=reply)
-                elif reply:
-                    await reply_telegram(chat_id, reply)
-                return {"ok": True}
+    # 1. Obsługa załączników: zdjęcia (także wysłane jako plik), PDF i notatki głosowe
+    if photo or voice or document:
+        doc_mime = (document or {}).get("mime_type") or ""
+        if photo:
+            file_id, mime = photo[-1]["file_id"], "image/jpeg"
+        elif voice:
+            file_id, mime = voice["file_id"], "audio/ogg"
+        elif doc_mime.startswith("image/") or doc_mime == "application/pdf":
+            file_id, mime = document["file_id"], doc_mime
+        else:
+            await reply_telegram(chat_id, "⚠️ Nie obsługuję tego typu pliku. Wyślij zdjęcie, PDF albo notatkę głosową.")
+            return {"ok": True}
 
-    # 2. Obsługa notatek głosowych (Voice notes)
-    if voice:
-        file_id = voice["file_id"]
+        if voice:
+            prompt = "Wiadomość głosowa. Wykonaj dyspozycje domownika."
+        else:
+            prompt = caption or (
+                "Przeanalizuj ten obraz. Jeśli to lista zakupów lub paragon/lodówka - dodaj brakujące produkty. "
+                "Jeśli są na nim terminy (harmonogram śmieci, wizyty, plan zajęć, zaproszenie) - dodaj każdy z nich do kalendarza."
+            )
+
         content, _ = await download_telegram_file(file_id)
-        if content:
-            b64_audio = base64.b64encode(content).decode("utf-8")
-            media_parts = [{"inline_data": {"mime_type": "audio/ogg", "data": b64_audio}}]
-            reply, success, pending_events = await run_gemini_agent("Wiadomość głosowa. Wykonaj dyspozycje domownika.", sender, media_parts)
-            if success:
-                if pending_events:
-                    await ask_calendar_confirmation(chat_id, sender, pending_events, intro_msg=reply)
-                elif reply:
-                    await reply_telegram(chat_id, reply)
-                return {"ok": True}
+        if not content:
+            await reply_telegram(chat_id, "⚠️ Nie udało się pobrać pliku z Telegrama (limit to 20 MB). Wyślij go jeszcze raz.")
+            return {"ok": True}
+
+        media_parts = [{"inline_data": {"mime_type": mime, "data": base64.b64encode(content).decode("utf-8")}}]
+        reply, success, pending_events = await run_gemini_agent(prompt, sender, media_parts)
+        if not success:
+            what = "nagrania" if voice else "zdjęcia"
+            await reply_telegram(chat_id, f"⚠️ Nie udało się odczytać {what}. {reply}")
+        elif pending_events:
+            await ask_calendar_confirmation(chat_id, sender, pending_events, intro_msg=reply)
+        elif reply:
+            await reply_telegram(chat_id, reply)
+        return {"ok": True}
 
     # 3. Komendy systemowe / pomoc
     if text.lower() in ("/start", "/help", "/pomoc"):
@@ -2320,7 +2539,7 @@ async def telegram_webhook(request: Request, update: dict):
         return {"ok": True}
 
     if text.lower() in ("/kalendarz", "kalendarz", "/terminy", "terminy", "/wydarzenia", "wydarzenia"):
-        today_str = str(datetime.date.today())
+        today_str = get_poland_time().date().isoformat()
         url = f"{SUPABASE_URL}/rest/v1/home_calendar?event_date=gte.{today_str}&order=event_date.asc,event_time.asc&limit=15"
         client = get_http_client()
         resp = await client.get(url, headers=supabase_headers())
@@ -2361,7 +2580,8 @@ async def telegram_webhook(request: Request, update: dict):
     ]
     is_calendar_prefix = any(text.lower().startswith(p) for p in CALENDAR_PREFIXES)
 
-    if is_calendar_prefix:
+    # Kilka terminów w jednej wiadomości rozdziela AI (krok 6), szybki parser zna tylko jeden
+    if is_calendar_prefix and not looks_like_multiple_events(text):
         title, ev_date, ev_time, cat = parse_calendar_input(text, sender)
         pending_events = [{
             "title": title,
@@ -2411,8 +2631,17 @@ async def telegram_webhook(request: Request, update: dict):
             await reply_telegram(chat_id, reply)
         return {"ok": True}
 
-    # 7. AWARYJNY FALLBACK (gdyby Gemini było offline, a użytkownik wpisał zakupy bez słów kalendarzowych)
-    if not has_calendar_keyword:
+    # 7. AWARYJNY FALLBACK (gdyby Gemini było offline): terminy z datą, a bez słów kalendarzowych zakupy
+    if has_calendar_keyword or DATE_MENTION_RE.search(text):
+        events = parse_multiple_calendar_events(text, sender)
+        if events:
+            await ask_calendar_confirmation(
+                chat_id, sender, events,
+                intro_msg=f"⚠️ {reply} Terminy odczytałem prostym parserem, sprawdź je uważnie."
+            )
+        else:
+            await reply_telegram(chat_id, f"⚠️ {reply} Spróbuj ponownie za chwilę.")
+    else:
         parsed_items = split_and_parse_shopping(text)
         if parsed_items:
             client = get_http_client()
